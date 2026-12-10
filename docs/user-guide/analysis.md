@@ -854,8 +854,8 @@ hold (a latitude past ±90, a longitude past ±360, or more than 360° across), 
 metres given without `crs`; the error says to set `crs` to the extent's projected system.
 `extent` also takes the name of a vector layer (`"extent": "boundary"`), for the extent of its
 features (the selected ones, when it has a selection) converted into the system the raster is
-made in; a layer of one point is given a little area, and coordinates that system can't hold are
-left out of it and counted. The
+made in; a layer of one point is given a little area, and coordinates that system can't hold,
+or that aren't numbers, are left out of it and counted, as a loss. The
 environment's extent is in longitude and latitude (a layer's or the full extent is converted to
 them) and is held to the same limits: Environments refuses four numbers past them; a view
 showing the world repeated is taken as the whole world's longitudes when it is wider than a turn,

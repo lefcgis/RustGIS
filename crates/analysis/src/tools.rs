@@ -5847,11 +5847,12 @@ fn idw_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             .losses("IDW Interpolation", total, field, "a coordinate is not a finite number")
             .into_iter()
             .chain(beyond_note.map(projection_point_loss))
+            .chain(extent_note.map(projection_point_loss))
             .chain(note_loss(&crs_note))
             .chain(raster_losses(&r))
             .collect(),
         output: Output::Layers(vec![OutputLayer::Raster { file_name: format!("{name}.tif"), name, bytes }]),
-        messages: std::iter::once(msg).chain(note_message(crs_note)).chain(extent_note).collect(),
+        messages: std::iter::once(msg).chain(note_message(crs_note)).collect(),
     })
 }
 
@@ -5894,7 +5895,7 @@ enum GivenExtent {
     /// Four numbers, in the units of the system the raster is made in ([`interpolation_extent`]).
     Typed(Extent),
     /// A vector layer's, converted into that system, with a note on the coordinates of the layer
-    /// that the system can't hold, when there are any.
+    /// left out of it, when there are any.
     OfLayer(Extent, Option<String>),
 }
 
@@ -5913,12 +5914,13 @@ fn given_extent(inp: &dyn Inputs, t: &str, crs: Crs) -> Result<GivenExtent, Stri
 /// The extent of the layer `ds` (named `name` in the run, held in the run's own system) in `crs`,
 /// the system an interpolation's raster is made in: around every coordinate of the rows a tool
 /// reads of it ([`Inputs::selection`]), each converted, not around its four corners, which bend.
-/// One that `crs` can't hold is left out and counted in the note; a layer with none it holds is
+/// One that `crs` can't hold, or with no finite place to convert, is left out and counted in the
+/// note, each kind apart, which the tools give as a loss; a layer with none it holds is
 /// refused, and so is one past what degrees hold ([`beyond_degrees`]), as a typed extent is. An
 /// extent with no width or height (one point, points in a row) is given some, as the input's is.
 fn layer_extent(inp: &dyn Inputs, ds: &Dataset, name: &str, crs: Crs) -> Result<(Extent, Option<String>), String> {
     let to = ToGrid::new(inp.work_crs(), crs)?;
-    let (mut e, mut left_out) = (Extent::EMPTY, 0usize);
+    let (mut e, mut beyond, mut unplaced) = (Extent::EMPTY, 0usize, 0usize);
     for (n, r) in selected_rows(inp.selection(name), ds.features.len()).enumerate() {
         if n % LOOK_EVERY == 0 {
             crate::control::check()?;
@@ -5926,7 +5928,8 @@ fn layer_extent(inp: &dyn Inputs, ds: &Dataset, name: &str, crs: Crs) -> Result<
         if let Some(g) = ds.features.geometry(r) {
             g.for_each_coord(|c| match to.try_place(c) {
                 Ok(c) => e.expand(c),
-                Err(_) => left_out += 1,
+                Err(Miss::Grid) => beyond += 1,
+                Err(Miss::Source) => unplaced += 1,
             });
         }
     }
@@ -5945,9 +5948,14 @@ fn layer_extent(inp: &dyn Inputs, ds: &Dataset, name: &str, crs: Crs) -> Result<
         ));
     }
     let e = if e.width() > 0.0 && e.height() > 0.0 { e } else { e.padded(0.05, min_pad(crs)) };
-    let note = (left_out > 0)
-        .then(|| format!("the extent is that of '{}' without {left_out} coordinate(s) that {} can't hold", ds.name, crs.label()));
-    Ok((e, note))
+    // The two misses apart: one the raster's system can't hold isn't one with no place to convert.
+    let beyond = (beyond > 0).then(|| format!("{beyond} coordinate(s) beyond what {} can hold", crs.label()));
+    let unplaced = (unplaced > 0).then(|| format!("{unplaced} coordinate(s) with no finite place in longitude/latitude"));
+    let without = match (beyond, unplaced) {
+        (Some(a), Some(b)) => Some(format!("{a} and {b}")),
+        (a, b) => a.or(b),
+    };
+    Ok((e, without.map(|w| format!("the extent is that of '{}' without {w}", ds.name))))
 }
 
 /// What a point [`beyond_degrees`] lies past: one point spans no width.
@@ -6135,6 +6143,7 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
             .losses("Ordinary Kriging", total, field, "a coordinate (or, for a line or polygon, its centre) is not a finite number")
             .into_iter()
             .chain(beyond_note.map(projection_point_loss))
+            .chain(extent_note.map(projection_point_loss))
             .chain(note_loss(&crs_note))
             .chain(raster_losses(&r))
             .collect(),
@@ -6142,7 +6151,7 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
             OutputLayer::Raster { file_name: format!("{name}.tif"), name, bytes: pred_bytes },
             OutputLayer::Raster { file_name: format!("{var_name}.tif"), name: var_name, bytes: var_bytes },
         ]),
-        messages: std::iter::once(msg).chain(note_message(crs_note)).chain(extent_note).collect(),
+        messages: std::iter::once(msg).chain(note_message(crs_note)).collect(),
     })
 }
 
@@ -13897,6 +13906,7 @@ mod tests {
             ds.crs = Some(Crs::LonLat);
             (name.to_string(), ds)
         };
+        let at = |x: f64, y: f64| Geometry::Point(Coord::new(x, y));
         let corners = [(-47.0, -20.5), (-42.0, -20.5), (-42.0, -17.0), (-47.0, -17.0), (-47.0, -20.5)];
         let ring: Vec<Coord> = corners.iter().map(|(x, y)| Coord::new(*x, *y)).collect();
         let m = Map(HashMap::from([
@@ -13906,6 +13916,9 @@ mod tests {
             layer("one", GeometryType::Point, vec![Geometry::Point(Coord::new(-44.0, -19.0))]),
             layer("none", GeometryType::Point, Vec::new()),
             layer("far", GeometryType::Point, vec![Geometry::Point(Coord::new(5_303_000.0, 7_394_000.0))]),
+            layer("polar", GeometryType::Point, vec![at(-44.0, -19.0), at(-43.0, -18.0), at(-43.5, 89.0)]),
+            layer("broken", GeometryType::Point, vec![at(-44.0, -19.0), at(-43.0, -18.0), at(f64::NAN, -18.5)]),
+            layer("both", GeometryType::Point, vec![at(-44.0, -19.0), at(-43.0, -18.0), at(-43.5, 89.0), at(f64::NAN, -18.5)]),
         ]));
         let run = |tool: &str, p: &serde_json::Value| {
             let r = crate::run(tool, &m, p).unwrap_or_else(|e| panic!("{tool} {p}: {e}"));
@@ -13935,6 +13948,26 @@ mod tests {
             // One point spans no area: it is given some, as the input's extent is.
             let (g, _) = run(tool, &serde_json::json!({"input": "pts", "field": "v", "extent": "one", "pixelSize": 0.003}));
             assert_eq!((g.crs, g.width, g.height), (Crs::LonLat, 7, 7), "{tool}");
+            // Coordinates left out of a layer's extent are a loss, each kind said apart: one the
+            // raster's system can't hold (Web Mercator, past 85.05° of latitude), and one that
+            // isn't a number. A layer with neither gives no loss.
+            let losses = |extent: &str| {
+                let p = serde_json::json!({"input": "pts", "field": "v", "extent": extent, "pixelSize": 10000, "crs": "EPSG:3857"});
+                let r = crate::run(tool, &m, &p).unwrap_or_else(|e| panic!("{tool} {extent}: {e}"));
+                assert!(r.messages.iter().all(|m| !m.contains("the extent is that of")), "{tool} {extent}: {:?}", r.messages);
+                r.losses.into_iter().map(|l| (l.code, l.text)).collect::<Vec<_>>()
+            };
+            let dropped = rustgis_data::loss::LossCode::DroppedGeometry;
+            assert_eq!(losses("area"), Vec::new(), "{tool}");
+            let web = Crs::WebMercator.label();
+            let polar = format!("the extent is that of 'polar' without 1 coordinate(s) beyond what {web} can hold");
+            assert_eq!(losses("polar"), vec![(dropped, polar)], "{tool}");
+            let broken = "the extent is that of 'broken' without 1 coordinate(s) with no finite place in longitude/latitude";
+            assert_eq!(losses("broken"), vec![(dropped, broken.to_string())], "{tool}");
+            let both = format!(
+                "the extent is that of 'both' without 1 coordinate(s) beyond what {web} can hold and 1 coordinate(s) with no finite place in longitude/latitude"
+            );
+            assert_eq!(losses("both"), vec![(dropped, both)], "{tool}");
             // Neither four numbers nor a layer.
             for bad in ["nowhere", "0,0,10", "a,b,c,d"] {
                 let p = serde_json::json!({"input": "pts", "field": "v", "extent": bad, "pixelSize": 0.1});
