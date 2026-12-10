@@ -5917,7 +5917,9 @@ fn given_extent(inp: &dyn Inputs, t: &str, crs: Crs) -> Result<GivenExtent, Stri
 /// One that `crs` can't hold, or with no finite place to convert, is left out and counted in the
 /// note, each kind apart, which the tools give as a loss; a layer with none it holds is
 /// refused, and so is one past what degrees hold ([`beyond_degrees`]), as a typed extent is. An
-/// extent with no width or height (one point, points in a row) is given some, as the input's is.
+/// extent with no width or height (one point, points in a row) is given some, as the input's is,
+/// kept within what degrees hold in a raster made in them. Cancel is looked at between features:
+/// one feature's vertices are read without a look between them.
 fn layer_extent(inp: &dyn Inputs, ds: &Dataset, name: &str, crs: Crs) -> Result<(Extent, Option<String>), String> {
     let to = ToGrid::new(inp.work_crs(), crs)?;
     let (mut e, mut beyond, mut unplaced) = (Extent::EMPTY, 0usize, 0usize);
@@ -5948,6 +5950,9 @@ fn layer_extent(inp: &dyn Inputs, ds: &Dataset, name: &str, crs: Crs) -> Result<
         ));
     }
     let e = if e.width() > 0.0 && e.height() > 0.0 { e } else { e.padded(0.05, min_pad(crs)) };
+    // A point at a pole, or a turn from Greenwich, padded: the part of it that degrees hold.
+    let e =
+        if crs.is_geographic() { Extent::new(e.min_x.max(-360.0), e.min_y.max(-90.0), e.max_x.min(360.0), e.max_y.min(90.0)) } else { e };
     // The two misses apart: one the raster's system can't hold isn't one with no place to convert.
     let beyond = (beyond > 0).then(|| format!("{beyond} coordinate(s) beyond what {} can hold", crs.label()));
     let unplaced = (unplaced > 0).then(|| format!("{unplaced} coordinate(s) with no finite place in longitude/latitude"));
@@ -13916,6 +13921,8 @@ mod tests {
             layer("one", GeometryType::Point, vec![Geometry::Point(Coord::new(-44.0, -19.0))]),
             layer("none", GeometryType::Point, Vec::new()),
             layer("far", GeometryType::Point, vec![Geometry::Point(Coord::new(5_303_000.0, 7_394_000.0))]),
+            layer("north", GeometryType::Point, vec![at(0.0, 90.0)]),
+            layer("south", GeometryType::Point, vec![at(0.0, -90.0)]),
             layer("polar", GeometryType::Point, vec![at(-44.0, -19.0), at(-43.0, -18.0), at(-43.5, 89.0)]),
             layer("broken", GeometryType::Point, vec![at(-44.0, -19.0), at(-43.0, -18.0), at(f64::NAN, -18.5)]),
             layer("both", GeometryType::Point, vec![at(-44.0, -19.0), at(-43.0, -18.0), at(-43.5, 89.0), at(f64::NAN, -18.5)]),
@@ -13968,6 +13975,16 @@ mod tests {
                 "the extent is that of 'both' without 1 coordinate(s) beyond what {web} can hold and 1 coordinate(s) with no finite place in longitude/latitude"
             );
             assert_eq!(losses("both"), vec![(dropped, both)], "{tool}");
+            // A point at a pole is given area on its side of the pole only: the extent is
+            // 89.99..90, not 89.99..90.01. The grid is laid from its top, and its last row may
+            // reach a cell past its bottom, as with four numbers.
+            for (name, south, north) in [("north", 89.99, 90.0), ("south", -90.0, -89.99)] {
+                let (g, _) = run(tool, &serde_json::json!({"input": "pts", "field": "v", "extent": name, "pixelSize": 0.001}));
+                let t = g.transform;
+                let (top, bottom) = (t.origin_y, t.origin_y + f64::from(g.height) * t.pixel_height);
+                assert!((top - north).abs() < 1e-9, "{tool} {name}: top {top}");
+                assert!(bottom <= south + 1e-9 && bottom > south - 0.001 - 1e-9, "{tool} {name}: bottom {bottom}");
+            }
             // Neither four numbers nor a layer.
             for bad in ["nowhere", "0,0,10", "a,b,c,d"] {
                 let p = serde_json::json!({"input": "pts", "field": "v", "extent": bad, "pixelSize": 0.1});
