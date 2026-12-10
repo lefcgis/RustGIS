@@ -904,7 +904,7 @@ pub static TOOLS: &[ToolSpec] = &[
                 kind: K::Text,
                 required: false,
                 default: "",
-                help: "xmin,ymin,xmax,ymax in the units of the system the raster is made in (see Coordinate System); the input's extent when empty.",
+                help: "xmin,ymin,xmax,ymax in the units of the system the raster is made in (see Coordinate System), or the name of a vector layer, for its extent; the input's extent when empty.",
             },
             P {
                 name: "pixelSize",
@@ -1070,7 +1070,7 @@ pub static TOOLS: &[ToolSpec] = &[
                 kind: K::Text,
                 required: false,
                 default: "",
-                help: "xmin,ymin,xmax,ymax in the units of the system the raster is made in (see Coordinate System); the input's extent when empty.",
+                help: "xmin,ymin,xmax,ymax in the units of the system the raster is made in (see Coordinate System), or the name of a vector layer, for its extent; the input's extent when empty.",
             },
             P {
                 name: "pixelSize",
@@ -5806,6 +5806,7 @@ fn idw_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             why.as_deref(),
         ));
     }
+    let (mut of_layer, mut extent_note) = (false, None);
     let extent = match s(p, "extent").trim() {
         "" => {
             let mut e = Extent::EMPTY;
@@ -5813,11 +5814,19 @@ fn idw_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             // Points in a row span no area: give the grid some.
             if e.width() > 0.0 && e.height() > 0.0 { e } else { e.padded(0.05, min_pad(crs)) }
         }
-        t => interpolation_extent(t, crs)?,
+        t => match given_extent(inp, t, crs)? {
+            GivenExtent::Typed(e) => e,
+            GivenExtent::OfLayer(e, note) => {
+                (of_layer, extent_note) = (true, note);
+                e
+            }
+        },
     };
     // Defaults only when a value is not given: a bad one is refused, not replaced.
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
-    let crs_note = in_its_units(p, crs, crs_note, &extent, &pts, &["extent", "pixelSize"]);
+    // A layer's extent is converted into the raster's system: it isn't read in its units as given.
+    let keys: &[&str] = if of_layer { &["pixelSize"] } else { &["extent", "pixelSize"] };
+    let crs_note = in_its_units(p, crs, crs_note, &extent, &pts, keys);
     let cell = match num(p, "pixelSize") {
         Some(c) if c > 0.0 => c,
         _ if given("pixelSize") => return Err("the pixel size must be more than zero".into()),
@@ -5842,7 +5851,7 @@ fn idw_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             .chain(raster_losses(&r))
             .collect(),
         output: Output::Layers(vec![OutputLayer::Raster { file_name: format!("{name}.tif"), name, bytes }]),
-        messages: std::iter::once(msg).chain(note_message(crs_note)).collect(),
+        messages: std::iter::once(msg).chain(note_message(crs_note)).chain(extent_note).collect(),
     })
 }
 
@@ -5868,7 +5877,7 @@ pub const DEGREES_HOLD: &str = "latitude within -90..90, longitude within -360..
 fn interpolation_extent(t: &str, crs: Crs) -> Result<Extent, String> {
     let v: Option<Vec<f64>> = t.split(',').map(|x| x.trim().parse().ok().filter(|x: &f64| x.is_finite())).collect();
     let Some([x0, y0, x1, y1]) = v.as_deref().and_then(|v| <[f64; 4]>::try_from(v).ok()) else {
-        return Err("the extent is xmin,ymin,xmax,ymax".into());
+        return Err("the extent is xmin,ymin,xmax,ymax, or the name of a vector layer".into());
     };
     let e = Extent::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
     if crs.is_geographic() && beyond_degrees(&e) {
@@ -5878,6 +5887,67 @@ fn interpolation_extent(t: &str, crs: Crs) -> Result<Extent, String> {
         ));
     }
     Ok(e)
+}
+
+/// The extent IDW Interpolation and Ordinary Kriging are given.
+enum GivenExtent {
+    /// Four numbers, in the units of the system the raster is made in ([`interpolation_extent`]).
+    Typed(Extent),
+    /// A vector layer's, converted into that system, with a note on the coordinates of the layer
+    /// that the system can't hold, when there are any.
+    OfLayer(Extent, Option<String>),
+}
+
+/// The extent `t` gives a raster made in `crs`: four numbers ([`interpolation_extent`]), or else
+/// the name of a vector layer, for its extent (#4071), as ArcGIS's processing extent and QGIS's
+/// "Calculate from layer" take one. Numbers are read first, so a layer is never taken for them;
+/// text that is neither gets the error for a bad extent, which names both.
+fn given_extent(inp: &dyn Inputs, t: &str, crs: Crs) -> Result<GivenExtent, String> {
+    let numbers = t.split(',').count() == 4 && t.split(',').all(|x| x.trim().parse::<f64>().is_ok());
+    match inp.dataset(t) {
+        Some(ds) if !numbers => layer_extent(inp, ds, t, crs).map(|(e, note)| GivenExtent::OfLayer(e, note)),
+        _ => interpolation_extent(t, crs).map(GivenExtent::Typed),
+    }
+}
+
+/// The extent of the layer `ds` (named `name` in the run, held in the run's own system) in `crs`,
+/// the system an interpolation's raster is made in: around every coordinate of the rows a tool
+/// reads of it ([`Inputs::selection`]), each converted, not around its four corners, which bend.
+/// One that `crs` can't hold is left out and counted in the note; a layer with none it holds is
+/// refused, and so is one past what degrees hold ([`beyond_degrees`]), as a typed extent is. An
+/// extent with no width or height (one point, points in a row) is given some, as the input's is.
+fn layer_extent(inp: &dyn Inputs, ds: &Dataset, name: &str, crs: Crs) -> Result<(Extent, Option<String>), String> {
+    let to = ToGrid::new(inp.work_crs(), crs)?;
+    let (mut e, mut left_out) = (Extent::EMPTY, 0usize);
+    for (n, r) in selected_rows(inp.selection(name), ds.features.len()).enumerate() {
+        if n % LOOK_EVERY == 0 {
+            crate::control::check()?;
+        }
+        if let Some(g) = ds.features.geometry(r) {
+            g.for_each_coord(|c| match to.try_place(c) {
+                Ok(c) => e.expand(c),
+                Err(_) => left_out += 1,
+            });
+        }
+    }
+    if e.is_empty() {
+        return Err(format!("the extent layer '{}' has no coordinates that {} holds", ds.name, crs.label()));
+    }
+    if crs.is_geographic() && beyond_degrees(&e) {
+        return Err(format!(
+            "the extent of '{}' ({},{},{},{}) is not in degrees ({DEGREES_HOLD}), the units of the system the raster is made in ({}): if the layer's coordinates are in metres or feet, give it the system they are in with Define Projection",
+            ds.name,
+            e.min_x,
+            e.min_y,
+            e.max_x,
+            e.max_y,
+            crs.label()
+        ));
+    }
+    let e = if e.width() > 0.0 && e.height() > 0.0 { e } else { e.padded(0.05, min_pad(crs)) };
+    let note = (left_out > 0)
+        .then(|| format!("the extent is that of '{}' without {left_out} coordinate(s) that {} can't hold", ds.name, crs.label()));
+    Ok((e, note))
 }
 
 /// What a point [`beyond_degrees`] lies past: one point spans no width.
@@ -5999,16 +6069,25 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         return Err(with_note(with_note("kriging needs at least two points with values".into(), beyond_note.as_deref()), why.as_deref()));
     }
 
+    let (mut of_layer, mut extent_note) = (false, None);
     let extent = match s(p, "extent").trim() {
         "" => {
             let mut e = Extent::EMPTY;
             pts.iter().for_each(|(c, _)| e.expand(*c));
             if e.width() > 0.0 && e.height() > 0.0 { e } else { e.padded(0.05, min_pad(crs)) }
         }
-        t => interpolation_extent(t, crs)?,
+        t => match given_extent(inp, t, crs)? {
+            GivenExtent::Typed(e) => e,
+            GivenExtent::OfLayer(e, note) => {
+                (of_layer, extent_note) = (true, note);
+                e
+            }
+        },
     };
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
-    let crs_note = in_its_units(p, crs, crs_note, &extent, &pts, &["extent", "pixelSize", "range"]);
+    // A layer's extent is converted into the raster's system: it isn't read in its units as given.
+    let keys: &[&str] = if of_layer { &["pixelSize", "range"] } else { &["extent", "pixelSize", "range"] };
+    let crs_note = in_its_units(p, crs, crs_note, &extent, &pts, keys);
     let neighbours = match num(p, "neighbours") {
         Some(n) if n >= 2.0 => (n as usize).min(32),
         Some(_) => return Err("neighbours must be at least 2".into()),
@@ -6063,7 +6142,7 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
             OutputLayer::Raster { file_name: format!("{name}.tif"), name, bytes: pred_bytes },
             OutputLayer::Raster { file_name: format!("{var_name}.tif"), name: var_name, bytes: var_bytes },
         ]),
-        messages: std::iter::once(msg).chain(note_message(crs_note)).collect(),
+        messages: std::iter::once(msg).chain(note_message(crs_note)).chain(extent_note).collect(),
     })
 }
 
@@ -13794,6 +13873,84 @@ mod tests {
                 let e = crate::run(tool, &m, &p).err().unwrap_or_default();
                 assert!(e.starts_with(&format!("the extent {bad} is not in degrees")), "{tool}: {bad}: {e}");
             }
+        }
+    }
+
+    /// #4071: `extent` takes a vector layer's name for its extent, converted into the system the
+    /// raster is made in, as well as four numbers. A layer of one point is given some area; text
+    /// that is neither numbers nor a layer, a layer with no coordinates and one past what degrees
+    /// hold are refused.
+    #[test]
+    fn an_extent_given_as_a_layer_is_that_layers_extent() {
+        let mut pts = Dataset::new("pts", GeometryType::Point, vec![Field::new("v", FieldType::Double)]);
+        for (x, y, v) in [(-43.94, -19.92, 6.0), (-42.54, -19.47, 9.0), (-46.87, -17.22, 16.0), (-43.62, -19.71, 33.0)] {
+            pts.push(Some(Geometry::Point(Coord::new(x, y))), vec![Value::Float(v)]);
+        }
+        pts.crs = Some(Crs::LonLat);
+        // The same points as a layer read in a projected system, which a run without `crs` uses.
+        let mut read = pts.clone();
+        read.name = "read".into();
+        read.crs = Some(Crs::Epsg(5880));
+        let layer = |name: &str, kind: GeometryType, shapes: Vec<Geometry>| {
+            let mut ds = Dataset::new(name, kind, Vec::new());
+            shapes.into_iter().for_each(|g| ds.push(Some(g), Vec::new()));
+            ds.crs = Some(Crs::LonLat);
+            (name.to_string(), ds)
+        };
+        let corners = [(-47.0, -20.5), (-42.0, -20.5), (-42.0, -17.0), (-47.0, -17.0), (-47.0, -20.5)];
+        let ring: Vec<Coord> = corners.iter().map(|(x, y)| Coord::new(*x, *y)).collect();
+        let m = Map(HashMap::from([
+            ("pts".to_string(), pts),
+            ("read".to_string(), read),
+            layer("area", GeometryType::Polygon, vec![Geometry::Polygon(vec![vec![ring]])]),
+            layer("one", GeometryType::Point, vec![Geometry::Point(Coord::new(-44.0, -19.0))]),
+            layer("none", GeometryType::Point, Vec::new()),
+            layer("far", GeometryType::Point, vec![Geometry::Point(Coord::new(5_303_000.0, 7_394_000.0))]),
+        ]));
+        let run = |tool: &str, p: &serde_json::Value| {
+            let r = crate::run(tool, &m, p).unwrap_or_else(|e| panic!("{tool} {p}: {e}"));
+            let Output::Layers(out) = &r.output else { panic!("{tool}: expected layers") };
+            let Some(OutputLayer::Raster { file_name, bytes, .. }) = out.first() else { panic!("{tool}: expected a raster") };
+            (rustgis_data::raster::read_bytes(file_name, bytes).unwrap_or_else(|e| panic!("{tool}: {e}")), r.messages)
+        };
+        for tool in ["idwInterpolation", "kriging"] {
+            // In degrees: the grid the same four numbers give.
+            let (typed, _) = run(tool, &serde_json::json!({"input": "pts", "field": "v", "extent": "-47,-20.5,-42,-17", "pixelSize": 0.1}));
+            let (named, _) = run(tool, &serde_json::json!({"input": "pts", "field": "v", "extent": "area", "pixelSize": 0.1}));
+            assert_eq!((named.crs, named.width, named.height), (Crs::LonLat, 50, 35), "{tool}");
+            assert_eq!(named.transform, typed.transform, "{tool}");
+            assert_eq!(named.bands[0].data, typed.bands[0].data, "{tool}");
+            // In a projected system: the layer's extent there, not its degrees read as metres. The
+            // rectangle is some 530 km by 390 km, so 10 km cells make a grid of about that many.
+            let p = serde_json::json!({"input": "pts", "field": "v", "extent": "area", "pixelSize": 10000, "crs": "EPSG:5880"});
+            let (g, messages) = run(tool, &p);
+            assert_eq!(g.crs, Crs::Epsg(5880), "{tool}");
+            assert!((50..=56).contains(&g.width) && (37..=42).contains(&g.height), "{tool}: {} × {}", g.width, g.height);
+            assert!(messages.iter().all(|m| !m.contains("extent")), "{tool}: {messages:?}");
+            // With the system taken from the layer, the note names the pixel size as read in its
+            // units, and not the extent: a layer's is converted.
+            let (g, messages) = run(tool, &serde_json::json!({"input": "read", "field": "v", "extent": "area", "pixelSize": 10000}));
+            assert_eq!(g.crs, Crs::Epsg(5880), "{tool}");
+            assert!(messages.iter().any(|m| m.contains("(pixelSize as given, in its units)")), "{tool}: {messages:?}");
+            // One point spans no area: it is given some, as the input's extent is.
+            let (g, _) = run(tool, &serde_json::json!({"input": "pts", "field": "v", "extent": "one", "pixelSize": 0.003}));
+            assert_eq!((g.crs, g.width, g.height), (Crs::LonLat, 7, 7), "{tool}");
+            // Neither four numbers nor a layer.
+            for bad in ["nowhere", "0,0,10", "a,b,c,d"] {
+                let p = serde_json::json!({"input": "pts", "field": "v", "extent": bad, "pixelSize": 0.1});
+                let e = crate::run(tool, &m, &p).err().unwrap_or_default();
+                assert_eq!(e, "the extent is xmin,ymin,xmax,ymax, or the name of a vector layer", "{tool}: {bad}");
+            }
+            let p = serde_json::json!({"input": "pts", "field": "v", "extent": "none", "pixelSize": 0.1});
+            assert_eq!(
+                crate::run(tool, &m, &p).err().as_deref(),
+                Some("the extent layer 'none' has no coordinates that EPSG:4326 holds"),
+                "{tool}"
+            );
+            let p = serde_json::json!({"input": "pts", "field": "v", "extent": "far", "pixelSize": 0.1});
+            let e = crate::run(tool, &m, &p).err().unwrap_or_default();
+            assert!(e.starts_with("the extent of 'far' (5303000,7394000,5303000,7394000) is not in degrees"), "{tool}: {e}");
+            assert!(e.ends_with("give it the system they are in with Define Projection"), "{tool}: {e}");
         }
     }
 
