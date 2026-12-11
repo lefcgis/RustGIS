@@ -5806,22 +5806,7 @@ fn idw_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             why.as_deref(),
         ));
     }
-    let (mut of_layer, mut extent_note) = (false, None);
-    let extent = match s(p, "extent").trim() {
-        "" => {
-            let mut e = Extent::EMPTY;
-            pts.iter().for_each(|(c, _)| e.expand(*c));
-            // Points in a row span no area: give the grid some.
-            if e.width() > 0.0 && e.height() > 0.0 { e } else { e.padded(0.05, min_pad(crs)) }
-        }
-        t => match given_extent(inp, t, crs)? {
-            GivenExtent::Typed(e) => e,
-            GivenExtent::OfLayer(e, note) => {
-                (of_layer, extent_note) = (true, note);
-                e
-            }
-        },
-    };
+    let GivenExtent { extent, of_layer, note: extent_note } = given_extent(inp, s(p, "extent").trim(), crs, &pts)?;
     // Defaults only when a value is not given: a bad one is refused, not replaced.
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
     // A layer's extent is converted into the raster's system: it isn't read in its units as given.
@@ -5890,24 +5875,33 @@ fn interpolation_extent(t: &str, crs: Crs) -> Result<Extent, String> {
     Ok(e)
 }
 
-/// The extent IDW Interpolation and Ordinary Kriging are given.
-enum GivenExtent {
-    /// Four numbers, in the units of the system the raster is made in ([`interpolation_extent`]).
-    Typed(Extent),
-    /// A vector layer's, converted into that system, with a note on the coordinates of the layer
-    /// left out of it, when there are any.
-    OfLayer(Extent, Option<String>),
+/// The extent IDW Interpolation and Ordinary Kriging make their raster in.
+struct GivenExtent {
+    /// In the units of the system the raster is made in.
+    extent: Extent,
+    /// Whether it is a vector layer's, converted into that system, and not read in its units.
+    of_layer: bool,
+    /// What of a layer was left out of its extent, when anything was.
+    note: Option<String>,
 }
 
-/// The extent `t` gives a raster made in `crs`: four numbers ([`interpolation_extent`]), or else
+/// The extent `t` gives a raster made in `crs` from `pts`: that of the points when it is empty
+/// (given some area when they are in a row), four numbers ([`interpolation_extent`]), or else
 /// the name of a vector layer, for its extent (#4071), as ArcGIS's processing extent and QGIS's
 /// "Calculate from layer" take one. Numbers are read first, so a layer is never taken for them;
 /// text that is neither gets the error for a bad extent, which names both.
-fn given_extent(inp: &dyn Inputs, t: &str, crs: Crs) -> Result<GivenExtent, String> {
+fn given_extent(inp: &dyn Inputs, t: &str, crs: Crs, pts: &[(Coord, f64)]) -> Result<GivenExtent, String> {
+    if t.is_empty() {
+        let mut e = Extent::EMPTY;
+        pts.iter().for_each(|(c, _)| e.expand(*c));
+        // Points in a row span no area: give the grid some.
+        let extent = if e.width() > 0.0 && e.height() > 0.0 { e } else { e.padded(0.05, min_pad(crs)) };
+        return Ok(GivenExtent { extent, of_layer: false, note: None });
+    }
     let numbers = t.split(',').count() == 4 && t.split(',').all(|x| x.trim().parse::<f64>().is_ok());
     match inp.dataset(t) {
-        Some(ds) if !numbers => layer_extent(inp, ds, t, crs).map(|(e, note)| GivenExtent::OfLayer(e, note)),
-        _ => interpolation_extent(t, crs).map(GivenExtent::Typed),
+        Some(ds) if !numbers => layer_extent(inp, ds, t, crs).map(|(extent, note)| GivenExtent { extent, of_layer: true, note }),
+        _ => interpolation_extent(t, crs).map(|extent| GivenExtent { extent, of_layer: false, note: None }),
     }
 }
 
@@ -5915,25 +5909,32 @@ fn given_extent(inp: &dyn Inputs, t: &str, crs: Crs) -> Result<GivenExtent, Stri
 /// the system an interpolation's raster is made in: around every coordinate of the rows a tool
 /// reads of it ([`Inputs::selection`]), each converted, not around its four corners, which bend.
 /// One that `crs` can't hold, or with no finite place to convert, is left out and counted in the
-/// note, each kind apart, which the tools give as a loss; a layer with none it holds is
+/// note, each kind apart, and so is a feature with no geometry or an empty one, which gives the
+/// extent nothing; the tools give the note as a loss. A layer with no coordinate `crs` holds is
 /// refused, and so is one past what degrees hold ([`beyond_degrees`]), as a typed extent is. An
 /// extent with no width or height (one point, points in a row) is given some, as the input's is,
 /// kept within what degrees hold in a raster made in them. Cancel is looked at between features:
 /// one feature's vertices are read without a look between them.
 fn layer_extent(inp: &dyn Inputs, ds: &Dataset, name: &str, crs: Crs) -> Result<(Extent, Option<String>), String> {
     let to = ToGrid::new(inp.work_crs(), crs)?;
-    let (mut e, mut beyond, mut unplaced) = (Extent::EMPTY, 0usize, 0usize);
+    let (mut e, mut beyond, mut unplaced, mut no_geometry) = (Extent::EMPTY, 0usize, 0usize, 0usize);
     for (n, r) in selected_rows(inp.selection(name), ds.features.len()).enumerate() {
         if n % LOOK_EVERY == 0 {
             crate::control::check()?;
         }
+        let mut coords = 0usize;
         if let Some(g) = ds.features.geometry(r) {
-            g.for_each_coord(|c| match to.try_place(c) {
-                Ok(c) => e.expand(c),
-                Err(Miss::Grid) => beyond += 1,
-                Err(Miss::Source) => unplaced += 1,
+            g.for_each_coord(|c| {
+                coords += 1;
+                match to.try_place(c) {
+                    Ok(c) => e.expand(c),
+                    Err(Miss::Grid) => beyond += 1,
+                    Err(Miss::Source) => unplaced += 1,
+                }
             });
         }
+        // No geometry, or one with no coordinate at all (an empty multipoint).
+        no_geometry += usize::from(coords == 0);
     }
     if e.is_empty() {
         return Err(format!("the extent layer '{}' has no coordinates that {} holds", ds.name, crs.label()));
@@ -5956,11 +5957,14 @@ fn layer_extent(inp: &dyn Inputs, ds: &Dataset, name: &str, crs: Crs) -> Result<
     // The two misses apart: one the raster's system can't hold isn't one with no place to convert.
     let beyond = (beyond > 0).then(|| format!("{beyond} coordinate(s) beyond what {} can hold", crs.label()));
     let unplaced = (unplaced > 0).then(|| format!("{unplaced} coordinate(s) with no finite place in longitude/latitude"));
-    let without = match (beyond, unplaced) {
-        (Some(a), Some(b)) => Some(format!("{a} and {b}")),
-        (a, b) => a.or(b),
+    let no_geometry = (no_geometry > 0).then(|| format!("{no_geometry} feature(s) with no geometry, or an empty one"));
+    let kinds: Vec<String> = [beyond, unplaced, no_geometry].into_iter().flatten().collect();
+    let without = match kinds.split_last() {
+        None => return Ok((e, None)),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
     };
-    Ok((e, without.map(|w| format!("the extent is that of '{}' without {w}", ds.name))))
+    Ok((e, Some(format!("the extent is that of '{}' without {without}", ds.name))))
 }
 
 /// What a point [`beyond_degrees`] lies past: one point spans no width.
@@ -6082,21 +6086,7 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         return Err(with_note(with_note("kriging needs at least two points with values".into(), beyond_note.as_deref()), why.as_deref()));
     }
 
-    let (mut of_layer, mut extent_note) = (false, None);
-    let extent = match s(p, "extent").trim() {
-        "" => {
-            let mut e = Extent::EMPTY;
-            pts.iter().for_each(|(c, _)| e.expand(*c));
-            if e.width() > 0.0 && e.height() > 0.0 { e } else { e.padded(0.05, min_pad(crs)) }
-        }
-        t => match given_extent(inp, t, crs)? {
-            GivenExtent::Typed(e) => e,
-            GivenExtent::OfLayer(e, note) => {
-                (of_layer, extent_note) = (true, note);
-                e
-            }
-        },
-    };
+    let GivenExtent { extent, of_layer, note: extent_note } = given_extent(inp, s(p, "extent").trim(), crs, &pts)?;
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
     // A layer's extent is converted into the raster's system: it isn't read in its units as given.
     let keys: &[&str] = if of_layer { &["pixelSize", "range"] } else { &["extent", "pixelSize", "range"] };
@@ -13926,6 +13916,23 @@ mod tests {
             layer("polar", GeometryType::Point, vec![at(-44.0, -19.0), at(-43.0, -18.0), at(-43.5, 89.0)]),
             layer("broken", GeometryType::Point, vec![at(-44.0, -19.0), at(-43.0, -18.0), at(f64::NAN, -18.5)]),
             layer("both", GeometryType::Point, vec![at(-44.0, -19.0), at(-43.0, -18.0), at(-43.5, 89.0), at(f64::NAN, -18.5)]),
+            // Two features that give an extent nothing: one with no geometry, one with an empty one.
+            ("bare".to_string(), {
+                let (_, mut ds) = layer(
+                    "bare",
+                    GeometryType::Point,
+                    vec![Geometry::MultiPoint(vec![Coord::new(-44.0, -19.0), Coord::new(-43.0, -18.0)])],
+                );
+                ds.push(None, Vec::new());
+                ds.push(Some(Geometry::MultiPoint(Vec::new())), Vec::new());
+                ds
+            }),
+            ("all".to_string(), {
+                let (_, mut ds) =
+                    layer("all", GeometryType::Point, vec![at(-44.0, -19.0), at(-43.0, -18.0), at(-43.5, 89.0), at(f64::NAN, -18.5)]);
+                ds.push(None, Vec::new());
+                ds
+            }),
         ]));
         let run = |tool: &str, p: &serde_json::Value| {
             let r = crate::run(tool, &m, p).unwrap_or_else(|e| panic!("{tool} {p}: {e}"));
@@ -13975,6 +13982,13 @@ mod tests {
                 "the extent is that of 'both' without 1 coordinate(s) beyond what {web} can hold and 1 coordinate(s) with no finite place in longitude/latitude"
             );
             assert_eq!(losses("both"), vec![(dropped, both)], "{tool}");
+            // Features with no geometry, or an empty one, give the extent nothing: counted too.
+            let bare = "the extent is that of 'bare' without 2 feature(s) with no geometry, or an empty one";
+            assert_eq!(losses("bare"), vec![(dropped, bare.to_string())], "{tool}");
+            let all = format!(
+                "the extent is that of 'all' without 1 coordinate(s) beyond what {web} can hold, 1 coordinate(s) with no finite place in longitude/latitude and 1 feature(s) with no geometry, or an empty one"
+            );
+            assert_eq!(losses("all"), vec![(dropped, all)], "{tool}");
             // A point at a pole is given area on its side of the pole only: the extent is
             // 89.99..90, not 89.99..90.01. The grid is laid from its top, and its last row may
             // reach a cell past its bottom, as with four numbers.
